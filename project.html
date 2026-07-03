@@ -1,0 +1,2195 @@
+{
+  "name": "podcast-platform-backend",
+  "version": "1.0.0",
+  "description": "Backend API for the Podcast Streaming Platform",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.3.0",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.1",
+    "uuid": "^9.0.1"
+  }
+}
+// db.js
+// Sets up the SQLite database and creates every table the app needs.
+// SQLite is used because it needs zero setup (no server to install) --
+// perfect for a student project. The whole database lives in one file:
+// backend/podcast.db (created automatically the first time you run the app).
+
+const Database = require('better-sqlite3');
+const path = require('path');
+
+const db = new Database(path.join(__dirname, 'podcast.db'));
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+// ---------- USERS ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  is_creator INTEGER NOT NULL DEFAULT 0,
+  bio TEXT DEFAULT '',
+  avatar_url TEXT DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+
+// ---------- PODCASTS (shows) ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS podcasts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  creator_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'General',
+  language TEXT NOT NULL DEFAULT 'English',
+  cover_url TEXT DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+
+// ---------- EPISODES ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS episodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  podcast_id INTEGER NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT DEFAULT '',
+  audio_url TEXT NOT NULL,
+  duration_seconds INTEGER DEFAULT 0,
+  transcript TEXT DEFAULT '',
+  published_at TEXT NOT NULL DEFAULT (datetime('now')),
+  play_count INTEGER NOT NULL DEFAULT 0
+);
+`);
+
+// ---------- CHAPTER MARKERS ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS chapters (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  start_seconds INTEGER NOT NULL
+);
+`);
+
+// ---------- GUEST PROFILES ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS guests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  bio TEXT DEFAULT '',
+  social_url TEXT DEFAULT ''
+);
+`);
+
+// ---------- SUBSCRIPTIONS ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  podcast_id INTEGER NOT NULL REFERENCES podcasts(id) ON DELETE CASCADE,
+  notify INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id, podcast_id)
+);
+`);
+
+// ---------- PLAY HISTORY (also powers analytics + "continue listening") ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS play_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  progress_seconds INTEGER NOT NULL DEFAULT 0,
+  completed INTEGER NOT NULL DEFAULT 0,
+  played_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+
+// ---------- CLIPS (clip sharing) ----------
+db.exec(`
+CREATE TABLE IF NOT EXISTS clips (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  start_seconds INTEGER NOT NULL,
+  end_seconds INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+
+module.exports = db;
+// auth.js
+// Small helper for creating and checking login tokens (JWT).
+
+const jwt = require('jsonwebtoken');
+
+const SECRET = 'podcast-platform-secret-key-change-in-production';
+
+function createToken(user) {
+  return jwt.sign(
+    { id: user.id, name: user.name, is_creator: user.is_creator },
+    SECRET,
+    { expiresIn: '7d' }
+  );
+}
+
+function requireAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'You need to log in first.' });
+  try {
+    req.user = jwt.verify(token, SECRET);
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Your session expired. Please log in again.' });
+  }
+}
+
+function optionalAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (token) {
+    try { req.user = jwt.verify(token, SECRET); } catch (err) { /* ignore */ }
+  }
+  next();
+}
+
+module.exports = { createToken, requireAuth, optionalAuth, SECRET };
+// server.js
+// This is the whole backend API for the Podcast Streaming Platform.
+// It's kept in one file on purpose (easier to follow as a beginner) but is
+// organized into clear sections so you can find things fast.
+//
+// To run: npm install, then npm start (see README.md).
+
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const multer = require('multer');
+const bcrypt = require('bcryptjs');
+const { v4: uuidv4 } = require('uuid');
+
+const db = require('./db');
+const { createToken, requireAuth, optionalAuth } = require('./auth');
+
+const app = express();
+const PORT = process.env.PORT || 4000;
+
+app.use(cors());
+app.use(express.json());
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+// ============================================================
+// FILE UPLOADS (audio files + cover images)
+// ============================================================
+const audioStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, path.join(__dirname, 'uploads/audio')),
+  filename: (req, file, cb) => cb(null, uuidv4() + path.extname(file.originalname)),
+});
+const coverStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, path.join(__dirname, 'uploads/covers')),
+  filename: (req, file, cb) => cb(null, uuidv4() + path.extname(file.originalname)),
+});
+const uploadAudio = multer({ storage: audioStorage, limits: { fileSize: 300 * 1024 * 1024 } });
+const uploadCover = multer({ storage: coverStorage, limits: { fileSize: 10 * 1024 * 1024 } });
+
+// ============================================================
+// AUTH: signup / login / me
+// ============================================================
+app.post('/api/auth/signup', (req, res) => {
+  const { name, email, password, is_creator } = req.body;
+  if (!name || !email || !password) {
+    return res.status(400).json({ error: 'Name, email and password are all required.' });
+  }
+  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  if (existing) return res.status(409).json({ error: 'An account with that email already exists.' });
+
+  const password_hash = bcrypt.hashSync(password, 10);
+  const info = db.prepare(
+    'INSERT INTO users (name, email, password_hash, is_creator) VALUES (?, ?, ?, ?)'
+  ).run(name, email, password_hash, is_creator ? 1 : 0);
+
+  const user = db.prepare('SELECT id, name, email, is_creator FROM users WHERE id = ?').get(info.lastInsertRowid);
+  const token = createToken(user);
+  res.json({ token, user });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body;
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+    return res.status(401).json({ error: 'Email or password is incorrect.' });
+  }
+  const token = createToken(user);
+  delete user.password_hash;
+  res.json({ token, user });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  const user = db.prepare('SELECT id, name, email, is_creator, bio, avatar_url FROM users WHERE id = ?').get(req.user.id);
+  res.json({ user });
+});
+
+// ============================================================
+// PODCASTS: directory, detail, create (creator), update
+// ============================================================
+
+// Directory: list + search + filter by category/language + sort by popularity
+app.get('/api/podcasts', (req, res) => {
+  const { q, category, language, sort } = req.query;
+
+  let sql = `
+    SELECT p.*, u.name AS creator_name,
+      (SELECT COUNT(*) FROM episodes e WHERE e.podcast_id = p.id) AS episode_count,
+      (SELECT COALESCE(SUM(e.play_count), 0) FROM episodes e WHERE e.podcast_id = p.id) AS total_plays,
+      (SELECT COUNT(*) FROM subscriptions s WHERE s.podcast_id = p.id) AS subscriber_count
+    FROM podcasts p
+    JOIN users u ON u.id = p.creator_id
+    WHERE 1=1
+  `;
+  const params = [];
+  if (q) { sql += ' AND (p.title LIKE ? OR p.description LIKE ?)'; params.push(`%${q}%`, `%${q}%`); }
+  if (category) { sql += ' AND p.category = ?'; params.push(category); }
+  if (language) { sql += ' AND p.language = ?'; params.push(language); }
+
+  sql += sort === 'newest'
+    ? ' ORDER BY p.created_at DESC'
+    : ' ORDER BY total_plays DESC, subscriber_count DESC';
+
+  const podcasts = db.prepare(sql).all(...params);
+  res.json({ podcasts });
+});
+
+app.get('/api/podcasts/categories', (req, res) => {
+  const rows = db.prepare('SELECT DISTINCT category FROM podcasts ORDER BY category').all();
+  res.json({ categories: rows.map(r => r.category) });
+});
+
+app.get('/api/podcasts/:id', (req, res) => {
+  const podcast = db.prepare(`
+    SELECT p.*, u.name AS creator_name, u.bio AS creator_bio
+    FROM podcasts p JOIN users u ON u.id = p.creator_id WHERE p.id = ?
+  `).get(req.params.id);
+  if (!podcast) return res.status(404).json({ error: 'Podcast not found.' });
+
+  const episodes = db.prepare('SELECT * FROM episodes WHERE podcast_id = ? ORDER BY published_at DESC').all(req.params.id);
+  const subscriber_count = db.prepare('SELECT COUNT(*) c FROM subscriptions WHERE podcast_id = ?').get(req.params.id).c;
+
+  res.json({ podcast, episodes, subscriber_count });
+});
+
+// Creator only: create a new podcast (show)
+app.post('/api/podcasts', requireAuth, uploadCover.single('cover'), (req, res) => {
+  const { title, description, category, language } = req.body;
+  if (!title) return res.status(400).json({ error: 'A title is required.' });
+  const cover_url = req.file ? `/uploads/covers/${req.file.filename}` : '';
+
+  const info = db.prepare(
+    'INSERT INTO podcasts (creator_id, title, description, category, language, cover_url) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(req.user.id, title, description || '', category || 'General', language || 'English', cover_url);
+
+  const podcast = db.prepare('SELECT * FROM podcasts WHERE id = ?').get(info.lastInsertRowid);
+  res.json({ podcast });
+});
+
+// Creator's own podcasts (for the dashboard)
+app.get('/api/creator/podcasts', requireAuth, (req, res) => {
+  const podcasts = db.prepare(`
+    SELECT p.*,
+      (SELECT COUNT(*) FROM episodes e WHERE e.podcast_id = p.id) AS episode_count,
+      (SELECT COUNT(*) FROM subscriptions s WHERE s.podcast_id = p.id) AS subscriber_count
+    FROM podcasts p WHERE p.creator_id = ? ORDER BY p.created_at DESC
+  `).all(req.user.id);
+  res.json({ podcasts });
+});
+
+// ============================================================
+// EPISODES: upload, detail, chapters, guests, transcript
+// ============================================================
+
+// Upload a new episode -- accepts the audio file plus chapter/guest data as JSON strings
+app.post('/api/podcasts/:podcastId/episodes', requireAuth, uploadAudio.single('audio'), (req, res) => {
+  const podcast = db.prepare('SELECT * FROM podcasts WHERE id = ?').get(req.params.podcastId);
+  if (!podcast) return res.status(404).json({ error: 'Podcast not found.' });
+  if (podcast.creator_id !== req.user.id) return res.status(403).json({ error: 'This is not your podcast.' });
+  if (!req.file) return res.status(400).json({ error: 'An audio file is required.' });
+
+  const { title, description, duration_seconds, transcript, chapters, guests } = req.body;
+  const audio_url = `/uploads/audio/${req.file.filename}`;
+
+  const info = db.prepare(`
+    INSERT INTO episodes (podcast_id, title, description, audio_url, duration_seconds, transcript)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(req.params.podcastId, title || 'Untitled episode', description || '', audio_url, duration_seconds || 0, transcript || '');
+
+  const episodeId = info.lastInsertRowid;
+
+  // Chapters and guests arrive as JSON strings from the upload form
+  if (chapters) {
+    try {
+      JSON.parse(chapters).forEach(c => {
+        if (c.title && c.start_seconds !== undefined) {
+          db.prepare('INSERT INTO chapters (episode_id, title, start_seconds) VALUES (?, ?, ?)')
+            .run(episodeId, c.title, c.start_seconds);
+        }
+      });
+    } catch (e) { /* ignore malformed chapter data */ }
+  }
+  if (guests) {
+    try {
+      JSON.parse(guests).forEach(g => {
+        if (g.name) {
+          db.prepare('INSERT INTO guests (episode_id, name, bio, social_url) VALUES (?, ?, ?, ?)')
+            .run(episodeId, g.name, g.bio || '', g.social_url || '');
+        }
+      });
+    } catch (e) { /* ignore malformed guest data */ }
+  }
+
+  const episode = db.prepare('SELECT * FROM episodes WHERE id = ?').get(episodeId);
+  res.json({ episode });
+});
+
+app.get('/api/episodes/:id', optionalAuth, (req, res) => {
+  const episode = db.prepare(`
+    SELECT e.*, p.title AS podcast_title, p.cover_url, p.id AS podcast_id, u.name AS creator_name
+    FROM episodes e JOIN podcasts p ON p.id = e.podcast_id JOIN users u ON u.id = p.creator_id
+    WHERE e.id = ?
+  `).get(req.params.id);
+  if (!episode) return res.status(404).json({ error: 'Episode not found.' });
+
+  const chapters = db.prepare('SELECT * FROM chapters WHERE episode_id = ? ORDER BY start_seconds ASC').all(req.params.id);
+  const guests = db.prepare('SELECT * FROM guests WHERE episode_id = ?').all(req.params.id);
+
+  // Simple recommendation engine: other episodes from the same category, most played first
+  const recommendations = db.prepare(`
+    SELECT e.id, e.title, e.duration_seconds, p.title AS podcast_title, p.cover_url
+    FROM episodes e JOIN podcasts p ON p.id = e.podcast_id
+    WHERE p.category = (SELECT category FROM podcasts WHERE id = ?) AND e.id != ?
+    ORDER BY e.play_count DESC LIMIT 6
+  `).all(episode.podcast_id, req.params.id);
+
+  res.json({ episode, chapters, guests, recommendations });
+});
+
+// Record listening progress (also drives "resume where you left off" + analytics)
+app.post('/api/episodes/:id/progress', optionalAuth, (req, res) => {
+  const { progress_seconds, completed } = req.body;
+  db.prepare(`
+    INSERT INTO play_history (user_id, episode_id, progress_seconds, completed)
+    VALUES (?, ?, ?, ?)
+  `).run(req.user ? req.user.id : null, req.params.id, progress_seconds || 0, completed ? 1 : 0);
+
+  // Only bump the headline play count the first time a listen is logged past a few seconds
+  if ((progress_seconds || 0) > 5) {
+    db.prepare('UPDATE episodes SET play_count = play_count + 1 WHERE id = ?').run(req.params.id);
+  }
+  res.json({ ok: true });
+});
+
+// ============================================================
+// CLIPS (clip sharing)
+// ============================================================
+app.post('/api/episodes/:id/clips', (req, res) => {
+  const { start_seconds, end_seconds } = req.body;
+  const info = db.prepare('INSERT INTO clips (episode_id, start_seconds, end_seconds) VALUES (?, ?, ?)')
+    .run(req.params.id, start_seconds, end_seconds);
+  res.json({ clip_id: info.lastInsertRowid, share_url: `/episode.html?id=${req.params.id}&clip=${info.lastInsertRowid}` });
+});
+
+app.get('/api/clips/:id', (req, res) => {
+  const clip = db.prepare('SELECT * FROM clips WHERE id = ?').get(req.params.id);
+  if (!clip) return res.status(404).json({ error: 'Clip not found.' });
+  res.json({ clip });
+});
+
+// ============================================================
+// SUBSCRIPTIONS + personalized feed
+// ============================================================
+app.post('/api/podcasts/:id/subscribe', requireAuth, (req, res) => {
+  db.prepare('INSERT OR IGNORE INTO subscriptions (user_id, podcast_id) VALUES (?, ?)').run(req.user.id, req.params.id);
+  res.json({ ok: true });
+});
+
+app.delete('/api/podcasts/:id/subscribe', requireAuth, (req, res) => {
+  db.prepare('DELETE FROM subscriptions WHERE user_id = ? AND podcast_id = ?').run(req.user.id, req.params.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/me/subscriptions', requireAuth, (req, res) => {
+  const podcasts = db.prepare(`
+    SELECT p.*, s.notify FROM subscriptions s JOIN podcasts p ON p.id = s.podcast_id
+    WHERE s.user_id = ? ORDER BY p.title
+  `).all(req.user.id);
+  res.json({ podcasts });
+});
+
+// Personalized feed: newest episodes from podcasts the listener follows
+app.get('/api/me/feed', requireAuth, (req, res) => {
+  const episodes = db.prepare(`
+    SELECT e.*, p.title AS podcast_title, p.cover_url
+    FROM episodes e
+    JOIN podcasts p ON p.id = e.podcast_id
+    JOIN subscriptions s ON s.podcast_id = p.id
+    WHERE s.user_id = ?
+    ORDER BY e.published_at DESC LIMIT 50
+  `).all(req.user.id);
+  res.json({ episodes });
+});
+
+// ============================================================
+// CREATOR ANALYTICS
+// ============================================================
+app.get('/api/podcasts/:id/analytics', requireAuth, (req, res) => {
+  const podcast = db.prepare('SELECT * FROM podcasts WHERE id = ?').get(req.params.id);
+  if (!podcast || podcast.creator_id !== req.user.id) return res.status(403).json({ error: 'Not your podcast.' });
+
+  const episodes = db.prepare(`
+    SELECT e.id, e.title, e.play_count,
+      (SELECT COUNT(*) FROM play_history ph WHERE ph.episode_id = e.id AND ph.completed = 1) AS completions,
+      (SELECT COUNT(*) FROM play_history ph WHERE ph.episode_id = e.id) AS total_plays_logged
+    FROM episodes e WHERE e.podcast_id = ? ORDER BY e.play_count DESC
+  `).all(req.params.id);
+
+  const subscriber_count = db.prepare('SELECT COUNT(*) c FROM subscriptions WHERE podcast_id = ?').get(req.params.id).c;
+
+  const withRates = episodes.map(e => ({
+    ...e,
+    completion_rate: e.total_plays_logged ? Math.round((e.completions / e.total_plays_logged) * 100) : 0,
+  }));
+
+  res.json({ subscriber_count, episodes: withRates });
+});
+
+// ============================================================
+// MONETIZATION (scaffolded -- see README for how to wire up real Stripe)
+// ============================================================
+app.post('/api/podcasts/:id/donate', (req, res) => {
+  const { amount, name } = req.body;
+  res.json({
+    ok: true,
+    message: `(Demo mode) Recorded a $${amount} donation from ${name || 'a listener'}. Wire up Stripe Checkout here to accept real payments.`,
+  });
+});
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+app.listen(PORT, () => {
+  console.log(`Podcast platform API running on http://localhost:${PORT}`);
+});
+// api.js
+// Small wrapper around fetch() so every page talks to the backend the same
+// way, and a few helpers for handling the logged-in user.
+
+const API_BASE = 'http://localhost:4000';
+
+function getToken() { return localStorage.getItem('podcast_token'); }
+function getUser() {
+  const raw = localStorage.getItem('podcast_user');
+  return raw ? JSON.parse(raw) : null;
+}
+function saveSession(token, user) {
+  localStorage.setItem('podcast_token', token);
+  localStorage.setItem('podcast_user', JSON.stringify(user));
+}
+function clearSession() {
+  localStorage.removeItem('podcast_token');
+  localStorage.removeItem('podcast_user');
+}
+
+// Core request helper. `body` can be a plain object (sent as JSON) or a
+// FormData instance (for file uploads) -- it's auto-detected.
+async function api(path, { method = 'GET', body = null } = {}) {
+  const headers = {};
+  const token = getToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  let fetchBody = undefined;
+  if (body instanceof FormData) {
+    fetchBody = body; // let the browser set the multipart content-type
+  } else if (body) {
+    headers['Content-Type'] = 'application/json';
+    fetchBody = JSON.stringify(body);
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, { method, headers, body: fetchBody });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+  return data;
+}
+
+function fmtDuration(totalSeconds) {
+  const s = Math.floor(totalSeconds || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+function timeAgo(dateStr) {
+  const diff = (Date.now() - new Date(dateStr + 'Z').getTime()) / 1000;
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  if (diff < 2592000) return `${Math.floor(diff / 86400)}d ago`;
+  return new Date(dateStr).toLocaleDateString();
+}
+
+function showToast(msg) {
+  let toast = document.querySelector('.toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.className = 'toast';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = msg;
+  toast.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => toast.classList.remove('show'), 2600);
+}
+
+// Renders the top navigation login state -- called on every page.
+function renderAuthNav() {
+  const user = getUser();
+  const slot = document.getElementById('auth-slot');
+  if (!slot) return;
+  if (user) {
+    slot.innerHTML = `
+      ${user.is_creator ? '<a href="dashboard.html" class="btn btn-sm">Creator Dashboard</a>' : ''}
+      <a href="feed.html" class="btn btn-ghost btn-sm">My Feed</a>
+      <button class="btn btn-ghost btn-sm" id="logout-btn">Log out (${user.name.split(' ')[0]})</button>
+    `;
+    document.getElementById('logout-btn').onclick = () => {
+      clearSession();
+      location.reload();
+    };
+  } else {
+    slot.innerHTML = `<button class="btn btn-sm" id="open-login">Log in / Sign up</button>`;
+    document.getElementById('open-login').onclick = () => openAuthModal();
+  }
+}
+
+// ---------- Shared auth modal (injected into every page) ----------
+function injectAuthModal() {
+  if (document.getElementById('auth-modal')) return;
+  const div = document.createElement('div');
+  div.innerHTML = `
+  <div class="modal-backdrop" id="auth-modal">
+    <div class="modal">
+      <h2 id="auth-modal-title">Log in</h2>
+      <form id="auth-form">
+        <div class="form-row" id="name-row" style="display:none">
+          <label>Name</label>
+          <input type="text" id="auth-name" placeholder="Your name">
+        </div>
+        <div class="form-row">
+          <label>Email</label>
+          <input type="email" id="auth-email" required placeholder="you@example.com">
+        </div>
+        <div class="form-row">
+          <label>Password</label>
+          <input type="password" id="auth-password" required placeholder="••••••••">
+        </div>
+        <div class="form-row" id="creator-row" style="display:none">
+          <label style="display:flex;align-items:center;gap:8px;font-weight:400;">
+            <input type="checkbox" id="auth-is-creator" style="width:auto;"> I want to publish podcasts as a creator
+          </label>
+        </div>
+        <button class="btn btn-primary" type="submit" style="width:100%;justify-content:center;">Continue</button>
+      </form>
+      <div class="modal-switch">
+        <span id="auth-switch-text">New here? <a href="#" id="auth-switch-link">Create an account</a></span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="auth-close" style="margin-top:14px;width:100%;justify-content:center;">Cancel</button>
+    </div>
+  </div>`;
+  document.body.appendChild(div);
+
+  let mode = 'login';
+  const setMode = (m) => {
+    mode = m;
+    document.getElementById('auth-modal-title').textContent = m === 'login' ? 'Log in' : 'Create your account';
+    document.getElementById('name-row').style.display = m === 'login' ? 'none' : 'block';
+    document.getElementById('creator-row').style.display = m === 'login' ? 'none' : 'block';
+    document.getElementById('auth-switch-text').innerHTML = m === 'login'
+      ? 'New here? <a href="#" id="auth-switch-link">Create an account</a>'
+      : 'Already have an account? <a href="#" id="auth-switch-link">Log in</a>';
+    document.getElementById('auth-switch-link').onclick = (e) => { e.preventDefault(); setMode(m === 'login' ? 'signup' : 'login'); };
+  };
+  document.getElementById('auth-switch-link').onclick = (e) => { e.preventDefault(); setMode('signup'); };
+  document.getElementById('auth-close').onclick = () => closeAuthModal();
+
+  document.getElementById('auth-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const email = document.getElementById('auth-email').value;
+    const password = document.getElementById('auth-password').value;
+    try {
+      let data;
+      if (mode === 'login') {
+        data = await api('/api/auth/login', { method: 'POST', body: { email, password } });
+      } else {
+        const name = document.getElementById('auth-name').value;
+        const is_creator = document.getElementById('auth-is-creator').checked;
+        data = await api('/api/auth/signup', { method: 'POST', body: { name, email, password, is_creator } });
+      }
+      saveSession(data.token, data.user);
+      closeAuthModal();
+      showToast(`Welcome, ${data.user.name.split(' ')[0]}!`);
+      renderAuthNav();
+      if (window.onAuthSuccess) window.onAuthSuccess();
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+}
+
+function openAuthModal() {
+  injectAuthModal();
+  document.getElementById('auth-modal').classList.add('active');
+}
+function closeAuthModal() {
+  const m = document.getElementById('auth-modal');
+  if (m) m.classList.remove('active');
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  injectAuthModal();
+  renderAuthNav();
+});
+// player.js
+// A single global audio player that lives at the bottom of every page
+// (injected once, reused everywhere). Supports play/pause, ±15s skip,
+// variable speed, a waveform-style scrubber, and a simple play queue.
+
+const Player = (() => {
+  const audio = new Audio();
+  let queue = [];        // array of episode objects
+  let queueIndex = -1;
+  let barsEl = null;
+  let progressTimer = null;
+
+  function injectBar() {
+    if (document.getElementById('player-bar')) return;
+    const div = document.createElement('div');
+    div.innerHTML = `
+    <div class="player-bar" id="player-bar">
+      <div class="player-inner">
+        <div class="player-cover" id="pb-cover"></div>
+        <div class="player-meta">
+          <div class="t" id="pb-title">—</div>
+          <div class="s" id="pb-sub">—</div>
+        </div>
+        <div class="player-controls">
+          <button id="pb-prev" title="Previous in queue">⏮</button>
+          <button id="pb-back15" title="Back 15s">⟲15</button>
+          <button class="play-pause" id="pb-toggle" title="Play/Pause">▶</button>
+          <button id="pb-fwd15" title="Forward 15s">15⟳</button>
+          <button id="pb-next" title="Next in queue">⏭</button>
+        </div>
+        <span class="player-time" id="pb-current">0:00</span>
+        <div class="waveform player-progress" id="pb-waveform"></div>
+        <span class="player-time" id="pb-total">0:00</span>
+        <select class="speed-select" id="pb-speed">
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+          <option value="1.75">1.75x</option>
+          <option value="2">2x</option>
+        </select>
+        <button id="pb-clip" title="Share a clip" class="btn btn-ghost btn-sm">✂ Clip</button>
+      </div>
+    </div>`;
+    document.body.appendChild(div);
+    barsEl = document.getElementById('pb-waveform');
+    buildBars();
+
+    document.getElementById('pb-toggle').onclick = toggle;
+    document.getElementById('pb-back15').onclick = () => seekBy(-15);
+    document.getElementById('pb-fwd15').onclick = () => seekBy(15);
+    document.getElementById('pb-next').onclick = next;
+    document.getElementById('pb-prev').onclick = prev;
+    document.getElementById('pb-speed').onchange = (e) => { audio.playbackRate = parseFloat(e.target.value); };
+    document.getElementById('pb-clip').onclick = shareClip;
+
+    audio.addEventListener('play', () => { document.getElementById('pb-toggle').textContent = '⏸'; });
+    audio.addEventListener('pause', () => { document.getElementById('pb-toggle').textContent = '▶'; });
+    audio.addEventListener('timeupdate', updateProgress);
+    audio.addEventListener('ended', () => { logProgress(true); next(); });
+  }
+
+  // Waveform-style scrubber: 60 bars, filled amber up to playback position.
+  // Bar heights use a seeded pseudo-random pattern per episode so it looks
+  // like a real waveform instead of flat blocks.
+  function buildBars(seed = 1) {
+    barsEl.innerHTML = '';
+    let s = seed;
+    const rand = () => { s = (s * 9301 + 49297) % 233280; return s / 233280; };
+    for (let i = 0; i < 60; i++) {
+      const bar = document.createElement('div');
+      bar.className = 'bar';
+      const h = 25 + rand() * 75;
+      bar.style.height = h + '%';
+      bar.dataset.index = i;
+      barsEl.appendChild(bar);
+    }
+    barsEl.onclick = (e) => {
+      const rect = barsEl.getBoundingClientRect();
+      const pct = (e.clientX - rect.left) / rect.width;
+      if (audio.duration) audio.currentTime = pct * audio.duration;
+    };
+  }
+
+  function updateProgress() {
+    document.getElementById('pb-current').textContent = fmtDuration(audio.currentTime);
+    document.getElementById('pb-total').textContent = fmtDuration(audio.duration || 0);
+    const pct = audio.duration ? audio.currentTime / audio.duration : 0;
+    const bars = barsEl.querySelectorAll('.bar');
+    const filledCount = Math.floor(pct * bars.length);
+    bars.forEach((b, i) => b.classList.toggle('played', i < filledCount));
+  }
+
+  function seekBy(delta) {
+    audio.currentTime = Math.max(0, Math.min((audio.duration || 0), audio.currentTime + delta));
+  }
+
+  function toggle() {
+    if (audio.paused) audio.play(); else audio.pause();
+  }
+
+  function logProgress(completed = false) {
+    const ep = queue[queueIndex];
+    if (!ep) return;
+    api(`/api/episodes/${ep.id}/progress`, {
+      method: 'POST',
+      body: { progress_seconds: Math.floor(audio.currentTime), completed },
+    }).catch(() => {});
+  }
+
+  function next() {
+    if (queueIndex < queue.length - 1) { queueIndex++; loadCurrent(); }
+  }
+  function prev() {
+    if (queueIndex > 0) { queueIndex--; loadCurrent(); }
+  }
+
+  function loadCurrent() {
+    const ep = queue[queueIndex];
+    if (!ep) return;
+    document.getElementById('pb-title').textContent = ep.title;
+    document.getElementById('pb-sub').textContent = ep.podcast_title || '';
+    const cover = document.getElementById('pb-cover');
+    cover.innerHTML = ep.cover_url ? `<img src="${API_BASE}${ep.cover_url}">` : '';
+    audio.src = `${API_BASE}${ep.audio_url}`;
+    audio.playbackRate = parseFloat(document.getElementById('pb-speed').value);
+    buildBars(ep.id);
+    document.getElementById('player-bar').classList.add('active');
+    audio.play().catch(() => {});
+    clearInterval(progressTimer);
+    progressTimer = setInterval(() => logProgress(false), 15000);
+  }
+
+  // Public: play a single episode immediately (replaces queue with [episode, ...rest of its podcast])
+  function playEpisode(episode, queueList = null) {
+    injectBar();
+    queue = queueList || [episode];
+    queueIndex = queue.findIndex(e => e.id === episode.id);
+    if (queueIndex === -1) { queue = [episode]; queueIndex = 0; }
+    loadCurrent();
+  }
+
+  function addToQueue(episode) {
+    injectBar();
+    queue.push(episode);
+    showToast(`Added "${episode.title}" to queue`);
+    if (queueIndex === -1) { queueIndex = 0; loadCurrent(); }
+  }
+
+  async function shareClip() {
+    const ep = queue[queueIndex];
+    if (!ep) return;
+    const start = Math.max(0, Math.floor(audio.currentTime));
+    const end = Math.min(Math.floor(audio.duration || start + 30), start + 30);
+    try {
+      const data = await api(`/api/episodes/${ep.id}/clips`, { method: 'POST', body: { start_seconds: start, end_seconds: end } });
+      const url = `${location.origin}${location.pathname.replace(/[^/]*$/, '')}${data.share_url}`;
+      await navigator.clipboard.writeText(url).catch(() => {});
+      showToast('Clip link copied! (30s starting from here)');
+    } catch (e) {
+      showToast('Could not create clip right now.');
+    }
+  }
+
+  function seekTo(seconds) {
+    audio.currentTime = seconds;
+  }
+
+  return { playEpisode, addToQueue, injectBar, seekTo };
+})();
+/* =======================================================================
+   Podcast Platform — Visual identity
+   Mood: a late-night radio studio. Warm dial-glow amber against near-black,
+   a serif display face for editorial warmth, and a waveform/equalizer motif
+   that shows up in the player, loaders, and hover states.
+   ======================================================================= */
+
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,500&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+:root {
+  --bg: #14171c;
+  --surface: #1e222a;
+  --surface-raised: #262b34;
+  --border: #333a45;
+  --amber: #e8a33d;
+  --amber-dim: #a97a34;
+  --teal: #4fa8a0;
+  --text: #f2efe9;
+  --text-muted: #9aa0ac;
+  --danger: #d9695a;
+
+  --font-display: 'Fraunces', Georgia, serif;
+  --font-body: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'IBM Plex Mono', monospace;
+
+  --radius: 10px;
+  --radius-lg: 16px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: inherit; text-decoration: none; }
+button { font-family: inherit; cursor: pointer; }
+input, select, textarea { font-family: inherit; }
+
+img { max-width: 100%; display: block; }
+
+::selection { background: var(--amber); color: #14171c; }
+
+:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+
+/* ---------- Layout shell ---------- */
+.container {
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: rgba(20, 23, 28, 0.92);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 24px;
+  max-width: 1160px;
+  margin: 0 auto;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 18px;
+}
+.brand-mark span {
+  width: 3px;
+  background: var(--amber);
+  border-radius: 2px;
+  animation: eqbounce 1.4s ease-in-out infinite;
+}
+.brand-mark span:nth-child(1) { height: 40%; animation-delay: 0s; }
+.brand-mark span:nth-child(2) { height: 100%; animation-delay: 0.2s; }
+.brand-mark span:nth-child(3) { height: 65%; animation-delay: 0.4s; }
+.brand-mark span:nth-child(4) { height: 85%; animation-delay: 0.1s; }
+@keyframes eqbounce {
+  0%, 100% { transform: scaleY(0.4); }
+  50% { transform: scaleY(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brand-mark span { animation: none; }
+}
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  font-size: 14.5px;
+  color: var(--text-muted);
+}
+.nav-links a:hover { color: var(--text); }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+.btn:hover { border-color: var(--amber-dim); }
+.btn:active { transform: scale(0.98); }
+.btn-primary {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: #191307;
+}
+.btn-primary:hover { background: #f0ad4e; border-color: #f0ad4e; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--text-muted); }
+.btn-ghost:hover { color: var(--text); }
+.btn-sm { padding: 7px 14px; font-size: 13px; }
+.btn-danger { color: var(--danger); border-color: var(--danger); background: transparent; }
+
+/* ---------- Hero ---------- */
+.hero {
+  padding: 72px 0 48px;
+  position: relative;
+  overflow: hidden;
+}
+.hero-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--amber);
+  margin-bottom: 14px;
+}
+.hero h1 {
+  font-family: var(--font-display);
+  font-size: clamp(34px, 5vw, 56px);
+  line-height: 1.05;
+  font-weight: 600;
+  margin: 0 0 16px;
+  max-width: 14ch;
+}
+.hero p {
+  color: var(--text-muted);
+  font-size: 17px;
+  max-width: 52ch;
+  line-height: 1.6;
+  margin: 0 0 28px;
+}
+
+.search-row {
+  display: flex;
+  gap: 10px;
+  max-width: 560px;
+  flex-wrap: wrap;
+}
+.search-row input[type="search"] {
+  flex: 1;
+  min-width: 220px;
+  padding: 13px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14.5px;
+}
+.search-row input::placeholder { color: var(--text-muted); }
+
+/* ---------- Filters ---------- */
+.filters {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 8px 0 32px;
+}
+.filters select {
+  padding: 9px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+}
+.filter-chip {
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text-muted);
+  background: transparent;
+}
+.filter-chip.active {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+/* ---------- Podcast grid ---------- */
+.section-title {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 600;
+  margin: 40px 0 18px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.section-title .count {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 22px;
+}
+
+.pod-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+.pod-card:hover { transform: translateY(-3px); border-color: var(--amber-dim); }
+.pod-cover {
+  width: 100%;
+  aspect-ratio: 1;
+  background: linear-gradient(135deg, var(--surface-raised), #14171c);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: 15px;
+  text-align: center;
+  padding: 12px;
+}
+.pod-cover img { width: 100%; height: 100%; object-fit: cover; }
+.pod-info { padding: 14px 16px 16px; }
+.pod-title {
+  font-weight: 600;
+  font-size: 15px;
+  margin: 0 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pod-meta {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.pod-meta .dot::before { content: '•'; margin: 0 2px; }
+
+.badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+/* ---------- Podcast detail ---------- */
+.pod-header {
+  display: flex;
+  gap: 28px;
+  padding: 40px 0 20px;
+  flex-wrap: wrap;
+}
+.pod-header-cover {
+  width: 200px;
+  height: 200px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  flex-shrink: 0;
+  background: linear-gradient(135deg, var(--surface-raised), #14171c);
+}
+.pod-header-cover img { width: 100%; height: 100%; object-fit: cover; }
+.pod-header-info { flex: 1; min-width: 260px; }
+.pod-header-info h1 {
+  font-family: var(--font-display);
+  font-size: 34px;
+  margin: 6px 0 10px;
+}
+.pod-header-info .creator { color: var(--amber); font-weight: 600; font-size: 14.5px; }
+.pod-header-info p.desc { color: var(--text-muted); line-height: 1.6; max-width: 62ch; margin: 12px 0 18px; }
+.pod-actions { display: flex; gap: 10px; align-items: center; }
+
+.episode-list { margin-top: 24px; }
+.episode-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.episode-row:hover { background: rgba(255,255,255,0.02); }
+.ep-play-btn {
+  width: 42px; height: 42px; border-radius: 50%;
+  background: var(--surface-raised); border: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0; color: var(--amber); font-size: 15px;
+}
+.ep-play-btn:hover { border-color: var(--amber); }
+.ep-info { flex: 1; min-width: 0; }
+.ep-title { font-weight: 600; font-size: 15px; margin-bottom: 3px; }
+.ep-sub { color: var(--text-muted); font-size: 12.5px; font-family: var(--font-mono); }
+.ep-desc { color: var(--text-muted); font-size: 13px; margin-top: 4px; max-width: 70ch; }
+
+/* ---------- Waveform bars (signature motif) ---------- */
+.waveform {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 34px;
+  cursor: pointer;
+  flex: 1;
+}
+.waveform .bar {
+  flex: 1;
+  min-width: 2px;
+  background: var(--border);
+  border-radius: 2px;
+  transition: background 0.1s ease;
+}
+.waveform .bar.played { background: var(--amber); }
+.waveform:hover .bar.played { background: #f0ad4e; }
+
+/* ---------- Sticky player ---------- */
+.player-bar {
+  position: fixed;
+  bottom: 0; left: 0; right: 0;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding: 12px 20px;
+  display: none;
+  z-index: 100;
+}
+.player-bar.active { display: block; }
+.player-inner {
+  max-width: 1160px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.player-cover {
+  width: 48px; height: 48px; border-radius: 8px;
+  background: var(--surface-raised); flex-shrink: 0; overflow: hidden;
+}
+.player-cover img { width: 100%; height: 100%; object-fit: cover; }
+.player-meta { width: 180px; flex-shrink: 0; }
+.player-meta .t { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player-meta .s { color: var(--text-muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player-controls { display: flex; align-items: center; gap: 14px; flex-shrink: 0; }
+.player-controls button {
+  background: none; border: none; color: var(--text); font-size: 18px;
+  display: flex; align-items: center; justify-content: center;
+}
+.player-controls .play-pause {
+  width: 38px; height: 38px; border-radius: 50%;
+  background: var(--amber); color: #191307; font-size: 15px;
+}
+.player-time {
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted);
+  width: 40px; text-align: center; flex-shrink: 0;
+}
+.player-progress { flex: 1; min-width: 100px; }
+.speed-select {
+  background: var(--surface-raised); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: var(--font-mono);
+}
+
+/* ---------- Forms / dashboard ---------- */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 26px;
+}
+.form-row { margin-bottom: 16px; }
+.form-row label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: var(--text-muted);
+}
+.form-row input[type="text"],
+.form-row input[type="email"],
+.form-row input[type="password"],
+.form-row input[type="number"],
+.form-row textarea,
+.form-row select {
+  width: 100%;
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 14px;
+}
+.form-row textarea { min-height: 90px; resize: vertical; }
+.form-row input[type="file"] { color: var(--text-muted); font-size: 13px; }
+.form-hint { color: var(--text-muted); font-size: 12px; margin-top: 4px; }
+
+.repeat-block {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 10px;
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
+.tab {
+  padding: 10px 16px; font-size: 14px; color: var(--text-muted);
+  border-bottom: 2px solid transparent; font-weight: 600;
+}
+.tab.active { color: var(--amber); border-color: var(--amber); }
+
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 14px; margin-bottom: 26px; }
+.stat-box { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+.stat-box .num { font-family: var(--font-display); font-size: 28px; color: var(--amber); }
+.stat-box .lbl { color: var(--text-muted); font-size: 12.5px; margin-top: 4px; }
+
+table.analytics { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+table.analytics th { text-align: left; color: var(--text-muted); font-weight: 600; padding: 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid var(--border); }
+table.analytics td { padding: 10px; border-bottom: 1px solid var(--border); }
+
+.empty-state { text-align: center; padding: 60px 20px; color: var(--text-muted); }
+.empty-state h3 { font-family: var(--font-display); color: var(--text); font-size: 20px; margin-bottom: 8px; }
+
+.toast {
+  position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%);
+  background: var(--surface-raised); border: 1px solid var(--amber);
+  padding: 12px 20px; border-radius: 999px; font-size: 13.5px;
+  z-index: 200; opacity: 0; transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+.toast.show { opacity: 1; }
+
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(10,12,15,0.7);
+  display: none; align-items: center; justify-content: center; z-index: 150;
+  padding: 20px;
+}
+.modal-backdrop.active { display: flex; }
+.modal {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  padding: 28px; max-width: 400px; width: 100%;
+}
+.modal h2 { font-family: var(--font-display); margin-top: 0; }
+.modal-switch { text-align: center; margin-top: 14px; font-size: 13px; color: var(--text-muted); }
+.modal-switch a { color: var(--amber); font-weight: 600; }
+
+footer {
+  border-top: 1px solid var(--border);
+  padding: 30px 0 100px;
+  color: var(--text-muted);
+  font-size: 13px;
+  margin-top: 60px;
+}
+
+.chapter-list, .guest-list { list-style: none; padding: 0; margin: 10px 0; }
+.chapter-list li, .guest-list li {
+  padding: 8px 0; border-bottom: 1px solid var(--border);
+  display: flex; justify-content: space-between; font-size: 13.5px;
+  color: var(--text-muted);
+}
+.chapter-list li span.t { font-family: var(--font-mono); color: var(--amber); }
+.chapter-list li:hover { color: var(--text); cursor: pointer; }
+
+.transcript-box {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 18px; max-height: 260px; overflow-y: auto; font-size: 13.5px; line-height: 1.7; color: var(--text-muted);
+}
+
+@media (max-width: 640px) {
+  .player-meta { display: none; }
+  .pod-header { flex-direction: column; }
+  .nav-links { gap: 12px; font-size: 13px; }
+}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Late Signal — Discover Podcasts</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <a href="index.html" class="brand">
+      <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+      Late Signal
+    </a>
+    <div class="nav-links">
+      <a href="index.html">Discover</a>
+      <a href="feed.html">My Feed</a>
+      <a href="dashboard.html">Creators</a>
+      <span id="auth-slot"></span>
+    </div>
+  </div>
+</div>
+
+<div class="container">
+  <div class="hero">
+    <div class="hero-eyebrow">On air, on your time</div>
+    <h1>Every conversation worth tuning into.</h1>
+    <p>Discover shows by topic, host, and what listeners can't stop playing. Subscribe, queue up episodes, and pick up right where you left off.</p>
+    <div class="search-row">
+      <input type="search" id="search-input" placeholder="Search podcasts, topics, hosts…">
+      <button class="btn btn-primary" id="search-btn">Search</button>
+    </div>
+  </div>
+
+  <div class="filters">
+    <select id="category-filter"><option value="">All categories</option></select>
+    <select id="language-filter">
+      <option value="">All languages</option>
+      <option value="English">English</option>
+      <option value="Spanish">Spanish</option>
+      <option value="Hindi">Hindi</option>
+      <option value="French">French</option>
+      <option value="Other">Other</option>
+    </select>
+    <button class="filter-chip active" data-sort="popular">Popular</button>
+    <button class="filter-chip" data-sort="newest">Newest</button>
+  </div>
+
+  <div class="section-title">
+    Browse shows <span class="count" id="result-count"></span>
+  </div>
+  <div class="grid" id="podcast-grid"></div>
+</div>
+
+<footer>
+  <div class="container">Late Signal — a podcast streaming platform project.</div>
+</footer>
+
+<script src="js/api.js"></script>
+<script src="js/player.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
+// app.js — powers index.html (the podcast directory)
+
+let currentSort = 'popular';
+
+async function loadCategories() {
+  try {
+    const { categories } = await api('/api/podcasts/categories');
+    const sel = document.getElementById('category-filter');
+    categories.forEach(c => {
+      const opt = document.createElement('option');
+      opt.value = c; opt.textContent = c;
+      sel.appendChild(opt);
+    });
+  } catch (e) { /* ok to skip if backend not reachable yet */ }
+}
+
+function podcastCardHTML(p) {
+  const cover = p.cover_url
+    ? `<img src="${API_BASE}${p.cover_url}" alt="${p.title} cover art">`
+    : `<span>${p.title}</span>`;
+  return `
+  <a class="pod-card" href="podcast.html?id=${p.id}">
+    <div class="pod-cover">${cover}</div>
+    <div class="pod-info">
+      <div class="pod-title">${p.title}</div>
+      <div class="pod-meta">
+        <span class="badge">${p.category}</span>
+        <span class="dot"></span>${p.episode_count} eps
+        <span class="dot"></span>${p.subscriber_count} subs
+      </div>
+    </div>
+  </a>`;
+}
+
+async function loadPodcasts() {
+  const q = document.getElementById('search-input').value.trim();
+  const category = document.getElementById('category-filter').value;
+  const language = document.getElementById('language-filter').value;
+
+  const params = new URLSearchParams();
+  if (q) params.set('q', q);
+  if (category) params.set('category', category);
+  if (language) params.set('language', language);
+  params.set('sort', currentSort);
+
+  const grid = document.getElementById('podcast-grid');
+  grid.innerHTML = '<p style="color:var(--text-muted)">Loading shows…</p>';
+
+  try {
+    const { podcasts } = await api(`/api/podcasts?${params.toString()}`);
+    document.getElementById('result-count').textContent = `${podcasts.length} show${podcasts.length === 1 ? '' : 's'}`;
+    if (podcasts.length === 0) {
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">
+        <h3>No shows match yet</h3>
+        <p>Try a different search or category — or be the first to publish one from the Creator Dashboard.</p>
+      </div>`;
+      return;
+    }
+    grid.innerHTML = podcasts.map(podcastCardHTML).join('');
+  } catch (e) {
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">
+      <h3>Can't reach the server</h3>
+      <p>Make sure the backend is running (see README.md) at ${API_BASE}.</p>
+    </div>`;
+  }
+}
+
+document.getElementById('search-btn').onclick = loadPodcasts;
+document.getElementById('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadPodcasts(); });
+document.getElementById('category-filter').addEventListener('change', loadPodcasts);
+document.getElementById('language-filter').addEventListener('change', loadPodcasts);
+document.querySelectorAll('.filter-chip').forEach(chip => {
+  chip.onclick = () => {
+    document.querySelectorAll('.filter-chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    currentSort = chip.dataset.sort;
+    loadPodcasts();
+  };
+});
+
+loadCategories();
+loadPodcasts();
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Podcast — Late Signal</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <a href="index.html" class="brand">
+      <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+      Late Signal
+    </a>
+    <div class="nav-links">
+      <a href="index.html">Discover</a>
+      <a href="feed.html">My Feed</a>
+      <a href="dashboard.html">Creators</a>
+      <span id="auth-slot"></span>
+    </div>
+  </div>
+</div>
+
+<div class="container" id="page-content">
+  <p style="color:var(--text-muted);margin-top:40px;">Loading…</p>
+</div>
+
+<footer>
+  <div class="container">Late Signal — a podcast streaming platform project.</div>
+</footer>
+
+<!-- Donation modal -->
+<div class="modal-backdrop" id="donate-modal">
+  <div class="modal">
+    <h2>Support this show</h2>
+    <form id="donate-form">
+      <div class="form-row">
+        <label>Amount (USD)</label>
+        <input type="number" id="donate-amount" min="1" value="5" required>
+      </div>
+      <div class="form-row">
+        <label>Your name (optional)</label>
+        <input type="text" id="donate-name" placeholder="Anonymous">
+      </div>
+      <button class="btn btn-primary" type="submit" style="width:100%;justify-content:center;">Send tip</button>
+      <p class="form-hint">Demo mode — connect Stripe in the backend to accept real payments (see README).</p>
+    </form>
+    <button class="btn btn-ghost btn-sm" id="donate-close" style="width:100%;justify-content:center;margin-top:8px;">Close</button>
+  </div>
+</div>
+
+<script src="js/api.js"></script>
+<script src="js/player.js"></script>
+<script src="js/podcast.js"></script>
+</body>
+</html>
+// podcast.js — powers podcast.html
+
+const podId = new URLSearchParams(location.search).get('id');
+let currentPodcast = null;
+let currentEpisodes = [];
+
+function episodeRowHTML(ep, podcast) {
+  return `
+  <div class="episode-row" data-ep-id="${ep.id}">
+    <button class="ep-play-btn" data-play="${ep.id}">▶</button>
+    <div class="ep-info">
+      <div class="ep-title"><a href="episode.html?id=${ep.id}">${ep.title}</a></div>
+      <div class="ep-sub">${fmtDuration(ep.duration_seconds)} · ${timeAgo(ep.published_at)} · ${ep.play_count} plays</div>
+      ${ep.description ? `<div class="ep-desc">${ep.description}</div>` : ''}
+    </div>
+    <button class="btn btn-ghost btn-sm" data-queue="${ep.id}" title="Add to queue">+ Queue</button>
+  </div>`;
+}
+
+function episodeToPlayerObj(ep, podcast) {
+  return { id: ep.id, title: ep.title, audio_url: ep.audio_url, podcast_title: podcast.title, cover_url: podcast.cover_url };
+}
+
+async function subscribeToggle(subscribed) {
+  if (!getUser()) { openAuthModal(); return; }
+  try {
+    if (subscribed) {
+      await api(`/api/podcasts/${podId}/subscribe`, { method: 'DELETE' });
+      showToast('Unsubscribed.');
+    } else {
+      await api(`/api/podcasts/${podId}/subscribe`, { method: 'POST' });
+      showToast('Subscribed! New episodes will show in your feed.');
+    }
+    render();
+  } catch (e) { showToast(e.message); }
+}
+
+async function render() {
+  const content = document.getElementById('page-content');
+  try {
+    const { podcast, episodes, subscriber_count } = await api(`/api/podcasts/${podId}`);
+    currentPodcast = podcast;
+    currentEpisodes = episodes;
+
+    // check subscription status by pulling user's subs (cheap for a student project)
+    let isSubscribed = false;
+    if (getUser()) {
+      try {
+        const { podcasts } = await api('/api/me/subscriptions');
+        isSubscribed = podcasts.some(p => p.id == podId);
+      } catch (e) {}
+    }
+
+    const cover = podcast.cover_url
+      ? `<img src="${API_BASE}${podcast.cover_url}" alt="${podcast.title} cover art">`
+      : `<span style="padding:20px;text-align:center;">${podcast.title}</span>`;
+
+    content.innerHTML = `
+      <div class="pod-header">
+        <div class="pod-header-cover">${cover}</div>
+        <div class="pod-header-info">
+          <span class="badge">${podcast.category} · ${podcast.language}</span>
+          <h1>${podcast.title}</h1>
+          <div class="creator">Hosted by ${podcast.creator_name}</div>
+          <p class="desc">${podcast.description || 'No description yet.'}</p>
+          <div class="pod-actions">
+            <button class="btn ${isSubscribed ? 'btn-danger' : 'btn-primary'}" id="sub-btn">
+              ${isSubscribed ? 'Unsubscribe' : '+ Subscribe'}
+            </button>
+            <button class="btn" id="donate-btn">♥ Support show</button>
+            <span style="color:var(--text-muted);font-size:13px;">${subscriber_count} subscribers</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-title">Episodes <span class="count">${episodes.length} total</span></div>
+      <div class="episode-list">
+        ${episodes.length ? episodes.map(ep => episodeRowHTML(ep, podcast)).join('') : `
+          <div class="empty-state"><h3>No episodes yet</h3><p>Check back soon.</p></div>`}
+      </div>
+    `;
+
+    document.getElementById('sub-btn').onclick = () => subscribeToggle(isSubscribed);
+    document.getElementById('donate-btn').onclick = () => document.getElementById('donate-modal').classList.add('active');
+
+    content.querySelectorAll('[data-play]').forEach(btn => {
+      btn.onclick = () => {
+        const ep = episodes.find(e => e.id == btn.dataset.play);
+        Player.playEpisode(episodeToPlayerObj(ep, podcast), episodes.map(e => episodeToPlayerObj(e, podcast)));
+      };
+    });
+    content.querySelectorAll('[data-queue]').forEach(btn => {
+      btn.onclick = () => {
+        const ep = episodes.find(e => e.id == btn.dataset.queue);
+        Player.addToQueue(episodeToPlayerObj(ep, podcast));
+      };
+    });
+
+  } catch (e) {
+    content.innerHTML = `<div class="empty-state"><h3>Couldn't load this show</h3><p>${e.message}</p></div>`;
+  }
+}
+
+document.getElementById('donate-close').onclick = () => document.getElementById('donate-modal').classList.remove('active');
+document.getElementById('donate-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const amount = document.getElementById('donate-amount').value;
+  const name = document.getElementById('donate-name').value;
+  try {
+    const data = await api(`/api/podcasts/${podId}/donate`, { method: 'POST', body: { amount, name } });
+    showToast(data.message);
+    document.getElementById('donate-modal').classList.remove('active');
+  } catch (e) { showToast(e.message); }
+};
+
+render();
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Episode — Late Signal</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <a href="index.html" class="brand">
+      <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+      Late Signal
+    </a>
+    <div class="nav-links">
+      <a href="index.html">Discover</a>
+      <a href="feed.html">My Feed</a>
+      <a href="dashboard.html">Creators</a>
+      <span id="auth-slot"></span>
+    </div>
+  </div>
+</div>
+
+<div class="container" id="page-content" style="padding-top:40px;padding-bottom:60px;">
+  <p style="color:var(--text-muted);">Loading…</p>
+</div>
+
+<script src="js/api.js"></script>
+<script src="js/player.js"></script>
+<script src="js/episode.js"></script>
+</body>
+</html>
+// episode.js — powers episode.html
+
+const params = new URLSearchParams(location.search);
+const episodeId = params.get('id');
+const clipId = params.get('clip');
+
+function recCardHTML(r) {
+  const cover = r.cover_url ? `<img src="${API_BASE}${r.cover_url}">` : `<span>${r.podcast_title}</span>`;
+  return `
+  <a class="pod-card" href="episode.html?id=${r.id}">
+    <div class="pod-cover">${cover}</div>
+    <div class="pod-info">
+      <div class="pod-title">${r.title}</div>
+      <div class="pod-meta">${r.podcast_title} <span class="dot"></span>${fmtDuration(r.duration_seconds)}</div>
+    </div>
+  </a>`;
+}
+
+async function render() {
+  const content = document.getElementById('page-content');
+  try {
+    const { episode, chapters, guests, recommendations } = await api(`/api/episodes/${episodeId}`);
+
+    const cover = episode.cover_url ? `<img src="${API_BASE}${episode.cover_url}">` : `<span>${episode.podcast_title}</span>`;
+
+    content.innerHTML = `
+      <div style="display:flex;gap:24px;flex-wrap:wrap;">
+        <div style="width:180px;height:180px;border-radius:16px;overflow:hidden;flex-shrink:0;background:var(--surface-raised);">${cover}</div>
+        <div style="flex:1;min-width:260px;">
+          <a href="podcast.html?id=${episode.podcast_id}" style="color:var(--amber);font-weight:600;font-size:13.5px;">${episode.podcast_title}</a>
+          <h1 style="font-family:var(--font-display);font-size:30px;margin:8px 0 10px;">${episode.title}</h1>
+          <div style="color:var(--text-muted);font-size:13px;font-family:var(--font-mono);margin-bottom:14px;">
+            ${fmtDuration(episode.duration_seconds)} · ${timeAgo(episode.published_at)} · ${episode.play_count} plays
+          </div>
+          <p style="color:var(--text-muted);line-height:1.6;max-width:60ch;">${episode.description || ''}</p>
+          <button class="btn btn-primary" id="play-btn" style="margin-top:8px;">▶ Play episode</button>
+        </div>
+      </div>
+
+      ${chapters.length ? `
+      <div class="section-title" style="margin-top:36px;">Chapters</div>
+      <ul class="chapter-list" id="chapter-list">
+        ${chapters.map(c => `<li data-t="${c.start_seconds}"><span>${c.title}</span><span class="t">${fmtDuration(c.start_seconds)}</span></li>`).join('')}
+      </ul>` : ''}
+
+      ${guests.length ? `
+      <div class="section-title">Guests on this episode</div>
+      <ul class="guest-list">
+        ${guests.map(g => `<li><span>${g.name}${g.bio ? ' — ' + g.bio : ''}</span>${g.social_url ? `<a href="${g.social_url}" target="_blank" style="color:var(--amber)">Profile ↗</a>` : ''}</li>`).join('')}
+      </ul>` : ''}
+
+      ${episode.transcript ? `
+      <div class="section-title">Transcript</div>
+      <div class="transcript-box">${episode.transcript.replace(/\n/g, '<br>')}</div>
+      ` : `
+      <div class="section-title">Transcript</div>
+      <p style="color:var(--text-muted);font-size:13.5px;">No transcript yet. Auto-generated transcripts can be added by connecting a speech-to-text service in the backend (see README).</p>
+      `}
+
+      ${recommendations.length ? `
+      <div class="section-title">More like this</div>
+      <div class="grid">${recommendations.map(recCardHTML).join('')}</div>` : ''}
+    `;
+
+    const playerObj = { id: episode.id, title: episode.title, audio_url: episode.audio_url, podcast_title: episode.podcast_title, cover_url: episode.cover_url };
+
+    document.getElementById('play-btn').onclick = () => {
+      Player.playEpisode(playerObj);
+      if (clipId) jumpToClip();
+    };
+
+    if (chapters.length) {
+      document.querySelectorAll('#chapter-list li').forEach(li => {
+        li.onclick = () => {
+          Player.playEpisode(playerObj);
+          setTimeout(() => Player.seekTo(parseInt(li.dataset.t, 10)), 300);
+        };
+      });
+    }
+
+    // If arriving from a shared clip link, auto-play and jump straight to the clip's start time
+    if (clipId) {
+      const { clip } = await api(`/api/clips/${clipId}`);
+      Player.playEpisode(playerObj);
+      setTimeout(() => Player.seekTo(clip.start_seconds), 400);
+      showToast(`Playing shared clip (${fmtDuration(clip.start_seconds)}–${fmtDuration(clip.end_seconds)})`);
+    }
+
+  } catch (e) {
+    content.innerHTML = `<div class="empty-state"><h3>Couldn't load this episode</h3><p>${e.message}</p></div>`;
+  }
+}
+
+render();
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>My Feed — Late Signal</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <a href="index.html" class="brand">
+      <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+      Late Signal
+    </a>
+    <div class="nav-links">
+      <a href="index.html">Discover</a>
+      <a href="feed.html">My Feed</a>
+      <a href="dashboard.html">Creators</a>
+      <span id="auth-slot"></span>
+    </div>
+  </div>
+</div>
+
+<div class="container">
+  <div class="section-title" style="margin-top:36px;">Your feed</div>
+  <div id="feed-content"></div>
+</div>
+
+<footer><div class="container">Late Signal — a podcast streaming platform project.</div></footer>
+
+<script src="js/api.js"></script>
+<script src="js/player.js"></script>
+<script src="js/feed.js"></script>
+</body>
+</html>
+// feed.js — powers feed.html
+
+function feedEpisodeHTML(ep) {
+  const cover = ep.cover_url ? `<img src="${API_BASE}${ep.cover_url}">` : `<span>${ep.podcast_title}</span>`;
+  return `
+  <div class="episode-row" data-ep-id="${ep.id}">
+    <button class="ep-play-btn" data-play="${ep.id}">▶</button>
+    <div class="ep-info">
+      <div class="ep-title"><a href="episode.html?id=${ep.id}">${ep.title}</a></div>
+      <div class="ep-sub">${ep.podcast_title} · ${fmtDuration(ep.duration_seconds)} · ${timeAgo(ep.published_at)}</div>
+    </div>
+  </div>`;
+}
+
+async function render() {
+  const el = document.getElementById('feed-content');
+  const user = getUser();
+  if (!user) {
+    el.innerHTML = `<div class="empty-state"><h3>Log in to see your feed</h3><p>Subscribe to shows and their newest episodes will show up here.</p></div>`;
+    openAuthModal();
+    window.onAuthSuccess = render;
+    return;
+  }
+  try {
+    const { episodes } = await api('/api/me/feed');
+    if (episodes.length === 0) {
+      el.innerHTML = `<div class="empty-state"><h3>Nothing here yet</h3><p>Subscribe to a few shows on the Discover page and their new episodes will appear here.</p><a href="index.html" class="btn btn-primary" style="margin-top:12px;display:inline-flex;">Browse shows</a></div>`;
+      return;
+    }
+    el.innerHTML = `<div class="episode-list">${episodes.map(feedEpisodeHTML).join('')}</div>`;
+    const list = episodes.map(e => ({ id: e.id, title: e.title, audio_url: e.audio_url, podcast_title: e.podcast_title, cover_url: e.cover_url }));
+    el.querySelectorAll('[data-play]').forEach(btn => {
+      btn.onclick = () => {
+        const ep = list.find(e => e.id == btn.dataset.play);
+        Player.playEpisode(ep, list);
+      };
+    });
+  } catch (e) {
+    el.innerHTML = `<div class="empty-state"><h3>Couldn't load your feed</h3><p>${e.message}</p></div>`;
+  }
+}
+
+render();
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Creator Dashboard — Late Signal</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <a href="index.html" class="brand">
+      <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+      Late Signal
+    </a>
+    <div class="nav-links">
+      <a href="index.html">Discover</a>
+      <a href="feed.html">My Feed</a>
+      <a href="dashboard.html">Creators</a>
+      <span id="auth-slot"></span>
+    </div>
+  </div>
+</div>
+
+<div class="container" style="padding-top:36px;">
+  <div class="section-title" style="margin-top:0;">Creator dashboard</div>
+  <div id="dashboard-content"></div>
+</div>
+
+<footer><div class="container">Late Signal — a podcast streaming platform project.</div></footer>
+
+<!-- New podcast modal -->
+<div class="modal-backdrop" id="new-podcast-modal">
+  <div class="modal" style="max-width:460px;">
+    <h2>Start a new show</h2>
+    <form id="new-podcast-form">
+      <div class="form-row"><label>Title</label><input type="text" id="np-title" required></div>
+      <div class="form-row"><label>Description</label><textarea id="np-desc"></textarea></div>
+      <div class="form-row">
+        <label>Category</label>
+        <input type="text" id="np-category" placeholder="e.g. Technology, True Crime, Comedy" required>
+      </div>
+      <div class="form-row">
+        <label>Language</label>
+        <select id="np-language">
+          <option>English</option><option>Spanish</option><option>Hindi</option><option>French</option><option>Other</option>
+        </select>
+      </div>
+      <div class="form-row"><label>Cover image (optional)</label><input type="file" id="np-cover" accept="image/*"></div>
+      <button class="btn btn-primary" type="submit" style="width:100%;justify-content:center;">Create show</button>
+    </form>
+    <button class="btn btn-ghost btn-sm" id="np-close" style="width:100%;justify-content:center;margin-top:8px;">Cancel</button>
+  </div>
+</div>
+
+<!-- Upload episode modal -->
+<div class="modal-backdrop" id="new-episode-modal">
+  <div class="modal" style="max-width:520px;max-height:88vh;overflow-y:auto;">
+    <h2>Upload a new episode</h2>
+    <form id="new-episode-form">
+      <input type="hidden" id="ne-podcast-id">
+      <div class="form-row"><label>Episode title</label><input type="text" id="ne-title" required></div>
+      <div class="form-row"><label>Description</label><textarea id="ne-desc"></textarea></div>
+      <div class="form-row">
+        <label>Audio file (mp3, wav, m4a)</label>
+        <input type="file" id="ne-audio" accept="audio/*" required>
+        <div class="form-hint">Duration is detected automatically once you pick a file.</div>
+      </div>
+      <input type="hidden" id="ne-duration" value="0">
+
+      <div class="form-row">
+        <label>Transcript (optional)</label>
+        <textarea id="ne-transcript" placeholder="Paste a transcript, or leave blank and add one later. Connect a speech-to-text API in the backend for auto-generation."></textarea>
+      </div>
+
+      <div class="form-row">
+        <label>Chapters (optional)</label>
+        <div id="chapter-rows"></div>
+        <button type="button" class="btn btn-ghost btn-sm" id="add-chapter">+ Add chapter</button>
+      </div>
+
+      <div class="form-row">
+        <label>Guests (optional)</label>
+        <div id="guest-rows"></div>
+        <button type="button" class="btn btn-ghost btn-sm" id="add-guest">+ Add guest</button>
+      </div>
+
+      <button class="btn btn-primary" type="submit" style="width:100%;justify-content:center;margin-top:10px;">Publish episode</button>
+    </form>
+    <button class="btn btn-ghost btn-sm" id="ne-close" style="width:100%;justify-content:center;margin-top:8px;">Cancel</button>
+  </div>
+</div>
+
+<script src="js/api.js"></script>
+<script src="js/dashboard.js"></script>
+</body>
+</html>
+// dashboard.js — powers dashboard.html
+
+let myPodcasts = [];
+let chapterCount = 0;
+let guestCount = 0;
+
+function requireCreator() {
+  const user = getUser();
+  const el = document.getElementById('dashboard-content');
+  if (!user) {
+    el.innerHTML = `<div class="empty-state"><h3>Log in to access your dashboard</h3></div>`;
+    openAuthModal();
+    window.onAuthSuccess = () => location.reload();
+    return false;
+  }
+  if (!user.is_creator) {
+    el.innerHTML = `<div class="empty-state"><h3>Creator account required</h3><p>Log in with a creator account, or sign up and check "I want to publish podcasts as a creator".</p></div>`;
+    return false;
+  }
+  return true;
+}
+
+function podcastDashCard(p) {
+  const cover = p.cover_url ? `<img src="${API_BASE}${p.cover_url}">` : `<span>${p.title}</span>`;
+  return `
+  <div class="pod-card" style="cursor:default;">
+    <div class="pod-cover">${cover}</div>
+    <div class="pod-info">
+      <div class="pod-title">${p.title}</div>
+      <div class="pod-meta"><span class="badge">${p.category}</span><span class="dot"></span>${p.episode_count} eps<span class="dot"></span>${p.subscriber_count} subs</div>
+      <div style="display:flex;gap:6px;margin-top:12px;flex-wrap:wrap;">
+        <button class="btn btn-sm btn-primary" data-upload="${p.id}">+ Episode</button>
+        <button class="btn btn-sm" data-analytics="${p.id}">Analytics</button>
+        <a class="btn btn-sm btn-ghost" href="podcast.html?id=${p.id}">View page</a>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function loadDashboard() {
+  if (!requireCreator()) return;
+  const el = document.getElementById('dashboard-content');
+  el.innerHTML = `<p style="color:var(--text-muted)">Loading your shows…</p>`;
+  try {
+    const { podcasts } = await api('/api/creator/podcasts');
+    myPodcasts = podcasts;
+    el.innerHTML = `
+      <button class="btn btn-primary" id="new-podcast-btn" style="margin-bottom:22px;">+ Start a new show</button>
+      <div id="analytics-panel"></div>
+      <div class="grid">${podcasts.map(podcastDashCard).join('') || ''}</div>
+      ${podcasts.length === 0 ? `<div class="empty-state"><h3>No shows yet</h3><p>Start your first show to begin publishing episodes.</p></div>` : ''}
+    `;
+    document.getElementById('new-podcast-btn').onclick = () => document.getElementById('new-podcast-modal').classList.add('active');
+    el.querySelectorAll('[data-upload]').forEach(b => b.onclick = () => openEpisodeModal(b.dataset.upload));
+    el.querySelectorAll('[data-analytics]').forEach(b => b.onclick = () => loadAnalytics(b.dataset.analytics));
+  } catch (e) {
+    el.innerHTML = `<div class="empty-state"><h3>Couldn't load dashboard</h3><p>${e.message}</p></div>`;
+  }
+}
+
+// ---------- New podcast ----------
+document.getElementById('np-close').onclick = () => document.getElementById('new-podcast-modal').classList.remove('active');
+document.getElementById('new-podcast-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append('title', document.getElementById('np-title').value);
+  fd.append('description', document.getElementById('np-desc').value);
+  fd.append('category', document.getElementById('np-category').value);
+  fd.append('language', document.getElementById('np-language').value);
+  const coverFile = document.getElementById('np-cover').files[0];
+  if (coverFile) fd.append('cover', coverFile);
+  try {
+    await api('/api/podcasts', { method: 'POST', body: fd });
+    showToast('Show created!');
+    document.getElementById('new-podcast-modal').classList.remove('active');
+    document.getElementById('new-podcast-form').reset();
+    loadDashboard();
+  } catch (e) { showToast(e.message); }
+};
+
+// ---------- New episode ----------
+function openEpisodeModal(podcastId) {
+  document.getElementById('ne-podcast-id').value = podcastId;
+  document.getElementById('chapter-rows').innerHTML = '';
+  document.getElementById('guest-rows').innerHTML = '';
+  chapterCount = 0; guestCount = 0;
+  document.getElementById('new-episode-form').reset();
+  document.getElementById('new-episode-modal').classList.add('active');
+}
+document.getElementById('ne-close').onclick = () => document.getElementById('new-episode-modal').classList.remove('active');
+
+document.getElementById('ne-audio').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const audio = document.createElement('audio');
+  audio.preload = 'metadata';
+  audio.onloadedmetadata = () => {
+    document.getElementById('ne-duration').value = Math.floor(audio.duration || 0);
+    URL.revokeObjectURL(audio.src);
+  };
+  audio.src = URL.createObjectURL(file);
+});
+
+document.getElementById('add-chapter').onclick = () => {
+  chapterCount++;
+  const id = `ch-${chapterCount}`;
+  const div = document.createElement('div');
+  div.className = 'repeat-block';
+  div.innerHTML = `
+    <div><label class="form-hint">Chapter title</label><input type="text" class="chapter-title" placeholder="e.g. Intro"></div>
+    <div><label class="form-hint">Starts at (seconds)</label><input type="number" class="chapter-start" min="0" value="0"></div>
+    <button type="button" class="btn btn-ghost btn-sm remove-row">✕</button>
+  `;
+  div.querySelector('.remove-row').onclick = () => div.remove();
+  document.getElementById('chapter-rows').appendChild(div);
+};
+
+document.getElementById('add-guest').onclick = () => {
+  guestCount++;
+  const div = document.createElement('div');
+  div.className = 'repeat-block';
+  div.style.gridTemplateColumns = '1fr 1fr 1fr auto';
+  div.innerHTML = `
+    <div><label class="form-hint">Guest name</label><input type="text" class="guest-name"></div>
+    <div><label class="form-hint">Bio</label><input type="text" class="guest-bio"></div>
+    <div><label class="form-hint">Social link</label><input type="text" class="guest-url" placeholder="https://…"></div>
+    <button type="button" class="btn btn-ghost btn-sm remove-row">✕</button>
+  `;
+  div.querySelector('.remove-row').onclick = () => div.remove();
+  document.getElementById('guest-rows').appendChild(div);
+};
+
+document.getElementById('new-episode-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const podcastId = document.getElementById('ne-podcast-id').value;
+  const chapters = [...document.querySelectorAll('#chapter-rows .repeat-block')].map(row => ({
+    title: row.querySelector('.chapter-title').value,
+    start_seconds: parseInt(row.querySelector('.chapter-start').value || '0', 10),
+  })).filter(c => c.title);
+  const guests = [...document.querySelectorAll('#guest-rows .repeat-block')].map(row => ({
+    name: row.querySelector('.guest-name').value,
+    bio: row.querySelector('.guest-bio').value,
+    social_url: row.querySelector('.guest-url').value,
+  })).filter(g => g.name);
+
+  const fd = new FormData();
+  fd.append('title', document.getElementById('ne-title').value);
+  fd.append('description', document.getElementById('ne-desc').value);
+  fd.append('duration_seconds', document.getElementById('ne-duration').value);
+  fd.append('transcript', document.getElementById('ne-transcript').value);
+  fd.append('chapters', JSON.stringify(chapters));
+  fd.append('guests', JSON.stringify(guests));
+  fd.append('audio', document.getElementById('ne-audio').files[0]);
+
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+  submitBtn.textContent = 'Uploading…';
+  submitBtn.disabled = true;
+  try {
+    await api(`/api/podcasts/${podcastId}/episodes`, { method: 'POST', body: fd });
+    showToast('Episode published!');
+    document.getElementById('new-episode-modal').classList.remove('active');
+    loadDashboard();
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    submitBtn.textContent = 'Publish episode';
+    submitBtn.disabled = false;
+  }
+};
+
+// ---------- Analytics ----------
+async function loadAnalytics(podcastId) {
+  const panel = document.getElementById('analytics-panel');
+  panel.innerHTML = `<p style="color:var(--text-muted)">Loading analytics…</p>`;
+  try {
+    const { subscriber_count, episodes } = await api(`/api/podcasts/${podcastId}/analytics`);
+    const totalPlays = episodes.reduce((sum, e) => sum + e.play_count, 0);
+    const avgCompletion = episodes.length
+      ? Math.round(episodes.reduce((s, e) => s + e.completion_rate, 0) / episodes.length) : 0;
+
+    panel.innerHTML = `
+      <div class="card" style="margin-bottom:26px;">
+        <div class="stat-grid">
+          <div class="stat-box"><div class="num">${subscriber_count}</div><div class="lbl">Subscribers</div></div>
+          <div class="stat-box"><div class="num">${totalPlays}</div><div class="lbl">Total plays</div></div>
+          <div class="stat-box"><div class="num">${avgCompletion}%</div><div class="lbl">Avg. completion rate</div></div>
+          <div class="stat-box"><div class="num">${episodes.length}</div><div class="lbl">Episodes</div></div>
+        </div>
+        <table class="analytics">
+          <thead><tr><th>Episode</th><th>Plays</th><th>Completion rate</th></tr></thead>
+          <tbody>
+            ${episodes.map(e => `<tr><td>${e.title}</td><td>${e.play_count}</td><td>${e.completion_rate}%</td></tr>`).join('') || '<tr><td colspan="3">No episodes yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    `;
+    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    panel.innerHTML = `<p style="color:var(--danger)">${e.message}</p>`;
+  }
+}
+
+loadDashboard();
